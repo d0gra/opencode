@@ -2,11 +2,61 @@ export * as OscpPlugin from "./oscp.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import { Agent } from "@opencode/schema/agent"
+import { Tool } from "@opencode/schema/tool"
 import { Global } from "@opencode/util/global"
-import { Effect } from "effect"
+import { Effect, Predicate } from "effect"
 import path from "path"
 
 const oscp = Agent.ID.make("oscp")
+
+// Tools OffSec prohibits in the OSCP/OSCP+ exam. Enforced as a hard, code-level block while
+// OSCP mode is active (not just prompt guidance), so the harness can never run one for you.
+// Sourced from the OSCP+ Exam Guide (help.offsec.com/hc/en-us/articles/360040165632):
+//  - "Automatic exploitation tools (e.g. db_autopwn, browser_autopwn, SQLmap, SQLninja etc.)"
+//  - "Mass vulnerability scanners (e.g. Nessus, NeXpose, OpenVAS, Canvas, Core Impact, SAINT, etc.)"
+//  - "Spoofing (IP, ARP, DNS, NBNS, etc)"
+//  - Metasploit/Meterpreter: one target only, no `check`, no pivoting, locked in on first use;
+//    only `msfvenom` and `exploit/multi/handler` are exempt and allowed against all targets.
+// Each entry is matched as a whole command token (by basename), so allowed tools whose names
+// merely contain a banned substring (nmap, nikto) are never caught.
+const BANNED: ReadonlyArray<{ readonly names: readonly string[]; readonly why: string }> = [
+  {
+    names: ["sqlmap", "sqlninja"],
+    why: "automatic SQL-injection exploitation tools are prohibited — do the injection manually",
+  },
+  {
+    names: ["nessus", "nessusd", "nexpose", "insightvm", "openvas", "openvasmd", "gvm", "gvm-cli", "canvas", "saint"],
+    why: "mass/commercial vulnerability scanners are prohibited — enumerate with nmap/nikto and verify by hand",
+  },
+  {
+    names: ["responder", "mitm6", "arpspoof", "dnsspoof", "ettercap", "bettercap", "macof", "nbtscan-spoof", "inveigh"],
+    why: "spoofing/poisoning (IP, ARP, DNS, NBNS, LLMNR) is prohibited",
+  },
+  {
+    names: ["msfconsole", "msfdb", "armitage", "msf"],
+    why: "the Metasploit console is blocked here: Metasploit may be used on ONE target only, never for pivoting or `check`, and it locks in on first use. Only msfvenom and exploit/multi/handler are allowed — run your single chosen MSF target deliberately outside this mode",
+  },
+]
+
+// The Metasploit auto-exploitation modules OffSec names explicitly, matched anywhere in the command.
+const BANNED_MODULES: readonly string[] = ["db_autopwn", "browser_autopwn"]
+
+// Returns the reason a command is blocked, or undefined if it is allowed. Splits the command on
+// shell metacharacters, reduces each token to its basename, and matches whole tokens only.
+function blockedReason(command: string): string | undefined {
+  const lower = command.toLowerCase()
+  for (const mod of BANNED_MODULES) if (lower.includes(mod)) return `${mod}: automatic exploitation is prohibited`
+  const tokens = lower.split(/[\s|&;<>()`$'"=]+/).filter(Boolean)
+  for (const raw of tokens) {
+    const base = raw.split("/").pop() ?? raw
+    for (const entry of BANNED) {
+      for (const name of entry.names) {
+        if (base === name || base.startsWith(name + ".")) return `${name}: ${entry.why}`
+      }
+    }
+  }
+  return undefined
+}
 
 // Standing system prompt for OSCP mode: a disciplined, operator-driven OSCP/OSCP+ lab and
 // exam-prep methodology. Authorization is a hard gate; the operator reviews and runs every
@@ -32,7 +82,7 @@ const system = (engagement: string) => `You are in OSCP mode: an offensive-secur
 
 - 100 raw points; historically 70 to pass (OffSec moved to a scaled 100–500 scale, 400 to pass, for exams from 1 Dec 2026 — confirm the current rule on OffSec's live exam guide). ~23h45m of testing, then the report.
 - Layout: one Active Directory set worth 40 points (credited per machine, e.g. 10/10/20 — NOT all-or-nothing, so a partial chain still scores) and three standalone machines worth 20 points each (10 for local.txt, 10 for proof.txt).
-- RESTRICTED / BANNED tooling — bake these limits into every suggestion, and warn the operator before anything near a line:
+- RESTRICTED / BANNED tooling — these are HARD-BLOCKED in this mode: a shell command that invokes one is refused before it runs (sqlmap/sqlninja, mass scanners like Nessus/OpenVAS/NeXpose, spoofing/poisoning tools like Responder/mitm6/ettercap, and the Metasploit console). Don't try to route around the block; use the allowed manual alternative. The limits:
   - Metasploit / Meterpreter: usable against ONE target for the whole exam, and NEVER for pivoting/\`autoroute\`. Do not reflexively run \`msf check\`, \`msfconsole\`, or an auto-exploit module. Flag your single MSF target as a scarce resource and ask the operator before spending it.
   - Automated exploitation and mass/auto-rooting tools are banned (e.g. sqlmap, automatic exploit chainers, commercial scanners' active exploitation). Enumeration scanners are fine; auto-EXPLOITATION is not.
   - Spoofing / poisoning / MITM is banned: no Responder LLMNR/NBT-NS/mDNS poisoning, no ARP spoofing, no NTLM relay as a "first foothold". Capture Net-NTLMv2 only by coercing a victim to YOUR listener through an in-scope channel you already control (see §6).
@@ -148,5 +198,23 @@ export const Plugin = define({
         item.permissions.push({ action: "question", resource: "*", effect: "allow" })
       })
     })
+
+    // Hard, code-level block: while OSCP mode is active, refuse any shell command that invokes a
+    // tool OffSec prohibits in the exam, before it runs. This is enforcement, not guidance — the
+    // model cannot talk its way past it. Mirrors how Plan mode guards edits with a tool hook.
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.gen(function* () {
+        if (event.agent !== oscp) return
+        if (!Predicate.isObject(event.input)) return
+        const command = (event.input as { command?: unknown }).command
+        if (typeof command !== "string") return
+        const reason = blockedReason(command)
+        if (!reason)
+          return
+        yield* new Tool.Error({
+          message: `Blocked by OSCP mode — ${reason}. OffSec prohibits this in the OSCP exam (see the exam guide's restricted-tools list). Run an allowed, manual alternative instead.`,
+        })
+      }),
+    )
   }),
 })
