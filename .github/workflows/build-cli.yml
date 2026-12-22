@@ -1,0 +1,71 @@
+name: build-cli
+
+# Builds the OpenCode CLI (this OSCP/OSAI build) from source into an installable
+# Linux x86_64 binary for Kali and other glibc distros. Uses the project's own Bun
+# toolchain and build script (packages/cli/script/build.ts), headless (--skip-web-ui,
+# so no Rust/Rune desktop toolchain is needed). Produces a tarball artifact on every
+# push to main, and also attaches it to a GitHub Release when you push a v* tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed only to create a Release on tag; artifact upload needs nothing extra
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build CLI (linux x64, glibc, headless)
+        working-directory: packages/cli
+        env:
+          OPENCODE_TARGET: linux-x64 # glibc x86_64; use linux-x64-baseline for non-AVX2 CPUs
+        run: bun run script/build.ts --skip-install --skip-web-ui
+
+      - name: Package tarball + checksum
+        run: |
+          set -euo pipefail
+          out="packages/cli/dist/cli-linux-x64"
+          test -x "$out/bin/opencode" || { echo "build output missing"; ls -R "$out" || true; exit 1; }
+          chmod +x "$out/bin/opencode"
+          tar -czf opencode-linux-x64.tar.gz -C "$out" .
+          sha256sum opencode-linux-x64.tar.gz | tee opencode-linux-x64.tar.gz.sha256
+          "$out/bin/opencode" --version || true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-linux-x64
+          path: |
+            opencode-linux-x64.tar.gz
+            opencode-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            opencode-linux-x64.tar.gz opencode-linux-x64.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "OpenCode CLI (OSCP/OSAI build) for Linux x86_64 (glibc). Download opencode-linux-x64.tar.gz, verify the sha256, extract, and run bin/opencode. See INSTALL-KALI.md."
